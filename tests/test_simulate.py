@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 import attipy as ap
 from attipy._transforms import _matrix_from_euler_zyx, _matrix_from_euler_zyx_batch
@@ -7,6 +8,7 @@ from attipy.simulate._dof import DOF, Beat, Constant
 from attipy.simulate._simulate import (
     _PACKAGE_PATH,
     Motion,
+    _angular_acceleration_body,
     _angular_velocity_body,
     _load_csd,
     _sample_motion,
@@ -24,6 +26,18 @@ def _eval_motion(motion, t):
     the DOFs ordered as in ``NAMES``, and (y, dydt, d2ydt2) along the second axis.
     """
     return np.array([getattr(motion, name)(t) for name in NAMES])
+
+
+class _Ramp(DOF):
+    """
+    Constant rate DOF signal, y = rate * t.
+    """
+
+    def __init__(self, rate):
+        self._rate = rate
+
+    def _evaluate(self, t):
+        return self._rate * t, self._rate * np.ones_like(t), np.zeros_like(t)
 
 
 def _strapdown_euler(fs, euler0, f_b, w_b):
@@ -279,6 +293,38 @@ class Test_angular_velocity_body:
         np.testing.assert_allclose(w_b, expected, atol=1e-8)
 
 
+class Test_angular_acceleration_body:
+    @pytest.mark.parametrize("axis", [0, 1, 2])
+    def test_level(self, axis):
+        # Level and at rest, the body and Euler angle accelerations coincide
+        euler_ddot = np.zeros((1, 3))
+        euler_ddot[0, axis] = 2.0
+
+        dw_b = _angular_acceleration_body(
+            np.zeros((1, 3)), np.zeros((1, 3)), euler_ddot
+        )
+
+        np.testing.assert_allclose(dw_b, euler_ddot, atol=1e-12)
+
+    def test_matches_angular_velocity_derivative(self):
+        rng = np.random.default_rng(0)
+        euler = rng.uniform(-np.pi / 2 + 0.1, np.pi / 2 - 0.1, size=(100, 3))
+        euler_dot = rng.standard_normal((100, 3))
+        euler_ddot = rng.standard_normal((100, 3))
+        h = 1e-5
+
+        dw_b = _angular_acceleration_body(euler, euler_dot, euler_ddot)
+
+        def w_b(dt):
+            return _angular_velocity_body(
+                euler + dt * euler_dot + 0.5 * dt**2 * euler_ddot,
+                euler_dot + dt * euler_ddot,
+            )
+
+        expected = (w_b(h) - w_b(-h)) / (2.0 * h)
+        np.testing.assert_allclose(dw_b, expected, atol=1e-8)
+
+
 class Test_sample_motion:
     def test_dof_order_maps_to_columns(self):
         class SomeDOF(DOF):
@@ -297,20 +343,26 @@ class Test_sample_motion:
         values = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
         dofs = Motion(**{name: SomeDOF(v) for name, v in zip(NAMES, values)})
 
-        pos, vel, acc, euler, euler_dot = _sample_motion(dofs, t)
+        pos, vel, acc, euler, euler_dot, euler_ddot = _sample_motion(dofs, t)
 
         np.testing.assert_allclose(pos, np.tile([1.0, 2.0, 3.0], (4, 1)))
         np.testing.assert_allclose(vel, np.tile([10.0, 20.0, 30.0], (4, 1)))
         np.testing.assert_allclose(acc, np.tile([100.0, 200.0, 300.0], (4, 1)))
         np.testing.assert_allclose(euler, np.tile([4.0, 5.0, 6.0], (4, 1)))
         np.testing.assert_allclose(euler_dot, np.tile([40.0, 50.0, 60.0], (4, 1)))
+        np.testing.assert_allclose(euler_ddot, np.tile([400.0, 500.0, 600.0], (4, 1)))
 
 
 class Test_trajectory:
     def test_default(self):
         t, *out = ap.simulate.trajectory()
         t_expect, *out_expect = ap.simulate.trajectory(
-            fs=10.0, n=10_000, g=9.80665, nav_frame="NED", motion="beat-6dof"
+            fs=10.0,
+            n=10_000,
+            g=9.80665,
+            nav_frame="NED",
+            motion="beat-6dof",
+            lever_arm=(0.0, 0.0, 0.0),
         )
 
         assert t.shape == (10_000,)
@@ -456,3 +508,231 @@ class Test_trajectory:
         t, *_ = ap.simulate.trajectory(n=100.0)
 
         assert len(t) == 100
+
+    def test_lever_arm_constant_attitude(self):
+        n = 100
+        motion = Motion(
+            x=Beat(amp=2.0, omega=2 * np.pi * 0.2, omega_beat=2 * np.pi * 0.02),
+            roll=Constant(0.1),
+            pitch=Constant(-0.2),
+            yaw=Constant(0.5),
+        )
+        lever_arm = np.array([1.0, -2.0, 3.0])
+
+        _, p_n, *out = ap.simulate.trajectory(n=n, motion=motion, lever_arm=lever_arm)
+        _, p_n_ref, *out_ref = ap.simulate.trajectory(n=n, motion=motion)
+
+        # Without rotation, only the position depends on the lever arm
+        R_nb = _matrix_from_euler_zyx(np.array([0.1, -0.2, 0.5]))
+        np.testing.assert_allclose(p_n - p_n_ref, np.tile(R_nb @ lever_arm, (n, 1)))
+        for arr, arr_ref in zip(out, out_ref):
+            np.testing.assert_allclose(arr, arr_ref, atol=1e-12)
+
+    def test_lever_arm_constant_rotation(self):
+        # Constant yaw rate, with the IMU on the x-axis -> circular motion
+        rate = 0.5
+        radius = 2.0
+        t, p_n, v_n, euler_nb, f_b, w_b = ap.simulate.trajectory(
+            n=200, motion=Motion(yaw=_Ramp(rate)), lever_arm=(radius, 0.0, 0.0)
+        )
+
+        c, s, zeros = np.cos(rate * t), np.sin(rate * t), np.zeros_like(t)
+        p_expect = radius * np.column_stack([c, s, zeros])
+        v_expect = radius * rate * np.column_stack([-s, c, zeros])
+        f_expect = np.tile([-radius * rate**2, 0.0, -9.80665], (200, 1))
+        np.testing.assert_allclose(p_n, p_expect, atol=1e-12)
+        np.testing.assert_allclose(v_n, v_expect, atol=1e-12)
+        np.testing.assert_allclose(f_b, f_expect, atol=1e-12)
+        np.testing.assert_allclose(w_b, np.tile([0.0, 0.0, rate], (200, 1)))
+
+    @pytest.mark.parametrize("nav_frame, g_z", [("NED", 9.80665), ("ENU", -9.80665)])
+    @pytest.mark.parametrize("motion", ["beat-6dof", "vessel-6dof"])
+    def test_lever_arm_kinematics(self, motion, nav_frame, g_z):
+        fs = 1000.0
+        kwargs = {"fs": fs, "n": 20_000, "motion": motion, "nav_frame": nav_frame}
+        lever_arm = np.array([2.0, -3.0, 4.0])
+
+        _, p_n, v_n, euler_nb, f_b, w_b = ap.simulate.trajectory(
+            lever_arm=lever_arm, **kwargs
+        )
+        _, p_n_ref, _, euler_nb_ref, _, w_b_ref = ap.simulate.trajectory(**kwargs)
+
+        # Rigid body -> same attitude and angular rate at all points
+        np.testing.assert_array_equal(euler_nb, euler_nb_ref)
+        np.testing.assert_array_equal(w_b, w_b_ref)
+
+        R_nb = _matrix_from_euler_zyx_batch(euler_nb)
+        np.testing.assert_allclose(p_n, p_n_ref + R_nb @ lever_arm)
+
+        # Velocity and acceleration validated by numerical differentiation
+        a_n = np.einsum("nij,nj->ni", R_nb, f_b) + [0.0, 0.0, g_z]
+        v_expect = (p_n[2:] - p_n[:-2]) * fs / 2.0
+        a_expect = (v_n[2:] - v_n[:-2]) * fs / 2.0
+        np.testing.assert_allclose(v_n[1:-1], v_expect, atol=1e-6)
+        np.testing.assert_allclose(a_n[1:-1], a_expect, atol=1e-6)
+
+    @pytest.mark.parametrize("motion", ["beat-3dof", "vessel-3dof"])
+    def test_lever_arm_pivot_point(self, motion):
+        # Pure rotation with a lever arm -> rotation about a fixed pivot point
+        lever_arm = np.array([1.0, -2.0, -10.0])
+        _, p_n, v_n, euler_nb, *_ = ap.simulate.trajectory(
+            n=1000, motion=motion, lever_arm=lever_arm
+        )
+
+        R_nb = _matrix_from_euler_zyx_batch(euler_nb)
+        np.testing.assert_allclose(p_n - R_nb @ lever_arm, 0.0, atol=1e-12)
+        np.testing.assert_allclose(
+            np.linalg.norm(p_n, axis=1), np.linalg.norm(lever_arm)
+        )
+        assert np.abs(v_n).max() > 0.1
+
+    @pytest.mark.parametrize("motion", PRESETS)
+    def test_lever_arm_enu(self, motion):
+        # The lever arm is used as given. Thus, it must be rotated 180 degrees about x,
+        # just as the presets, to represent the same physical location in ENU.
+        kwargs = {"n": 100, "motion": motion}
+        _, *out_ned = ap.simulate.trajectory(
+            nav_frame="NED", lever_arm=(1.0, 2.0, 3.0), **kwargs
+        )
+        _, *out_enu = ap.simulate.trajectory(
+            nav_frame="ENU", lever_arm=(1.0, -2.0, -3.0), **kwargs
+        )
+
+        for arr_enu, arr_ned in zip(out_enu, out_ned):
+            np.testing.assert_allclose(arr_enu[:, 0], arr_ned[:, 0], atol=1e-12)
+            np.testing.assert_allclose(arr_enu[:, 1:], -arr_ned[:, 1:], atol=1e-12)
+
+    @pytest.mark.parametrize("lever_arm", [1.0, (1.0, 2.0), np.zeros((1, 3))])
+    def test_lever_arm_shape_raises(self, lever_arm):
+        with pytest.raises(ValueError, match="'lever_arm' must have shape"):
+            ap.simulate.trajectory(n=10, lever_arm=lever_arm)
+
+    def test_lever_arm_non_finite_raises(self):
+        with pytest.raises(ValueError):
+            ap.simulate.trajectory(n=10, lever_arm=(0.0, np.nan, 0.0))
+
+
+class Test_increments:
+    @pytest.mark.parametrize("nav_frame, g_z", [("NED", 5.0), ("ENU", -5.0)])
+    def test_stationary(self, nav_frame, g_z):
+        fs = 20.0
+        n = 10
+        dv, dtheta = ap.simulate.increments(
+            fs, np.zeros((n, 3)), np.zeros((n, 3)), g=5.0, nav_frame=nav_frame
+        )
+
+        np.testing.assert_allclose(dv, np.tile([0.0, 0.0, -g_z / fs], (n - 1, 1)))
+        np.testing.assert_array_equal(dtheta, np.zeros((n - 1, 3)))
+
+    def test_default(self):
+        fs = 10.0
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(fs, 100)
+
+        out = ap.simulate.increments(fs, v_n, euler_nb)
+        out_expect = ap.simulate.increments(
+            fs, v_n, euler_nb, g=9.80665, nav_frame="NED"
+        )
+
+        for arr, arr_expect in zip(out, out_expect):
+            assert arr.shape == (99, 3)
+            np.testing.assert_array_equal(arr, arr_expect)
+
+    @pytest.mark.parametrize("axis, name", enumerate(("roll", "pitch", "yaw")))
+    def test_constant_rate(self, axis, name):
+        # Fixed axis of rotation -> no coning. The rates are high enough for roll
+        # and yaw to make several turns.
+        fs = 10.0
+        n = 200
+        rate = 0.05 if name == "pitch" else 1.0
+        motion = Motion(**{name: _Ramp(rate)})
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(fs, n, motion=motion)
+        euler_nb = (euler_nb + np.pi) % (2.0 * np.pi) - np.pi  # wrap to [-pi, pi)
+
+        _, dtheta = ap.simulate.increments(fs, v_n, euler_nb)
+
+        dtheta_expect = np.zeros((n - 1, 3))
+        dtheta_expect[:, axis] = rate / fs
+        np.testing.assert_allclose(dtheta, dtheta_expect, atol=1e-12)
+
+    @pytest.mark.parametrize("nav_frame", ["NED", "ENU"])
+    @pytest.mark.parametrize("motion", ["beat-6dof", "vessel-6dof"])
+    def test_matches_integrated_imu_signals(self, motion, nav_frame):
+        # Sculling and coning integrals evaluated numerically (midpoint rule) from
+        # high-rate specific force and angular rate signals
+        fs = 10.0
+        n = 101
+        oversampling = 200
+        fs_high = fs * oversampling
+        _, _, v_n, euler_nb, f_b, w_b = ap.simulate.trajectory(
+            2.0 * fs_high,
+            2 * oversampling * (n - 1) + 1,
+            motion=motion,
+            nav_frame=nav_frame,
+            lever_arm=(1.0, -2.0, 3.0),
+        )
+        v_n, euler_nb = v_n[:: 2 * oversampling], euler_nb[:: 2 * oversampling]
+        f_mid = f_b[1::2].reshape(n - 1, oversampling, 3)
+        w_mid = w_b[1::2].reshape(n - 1, oversampling, 3)
+
+        dv, dtheta = ap.simulate.increments(fs, v_n, euler_nb, nav_frame=nav_frame)
+
+        dv_expect = np.zeros((n - 1, 3))
+        R = Rotation.identity(n - 1)  # attitude relative to start of interval
+        for i in range(oversampling):
+            R_half = R * Rotation.from_rotvec(0.5 * w_mid[:, i] / fs_high)
+            dv_expect += R_half.apply(f_mid[:, i]) / fs_high
+            R = R * Rotation.from_rotvec(w_mid[:, i] / fs_high)
+        np.testing.assert_allclose(dv, dv_expect, atol=1e-8)
+        np.testing.assert_allclose(dtheta, R.as_rotvec(), atol=1e-8)
+
+    @pytest.mark.parametrize("nav_frame, g_z", [("NED", 9.80665), ("ENU", -9.80665)])
+    def test_strapdown(self, nav_frame, g_z):
+        # Strapdown integration of the increments is exact, also at low sampling rates
+        fs = 2.0
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(
+            fs, 1000, nav_frame=nav_frame, lever_arm=(1.0, -2.0, 3.0)
+        )
+
+        dv, dtheta = ap.simulate.increments(fs, v_n, euler_nb, nav_frame=nav_frame)
+
+        v_est = v_n[0]
+        R_est = Rotation.from_matrix(_matrix_from_euler_zyx(euler_nb[0]))
+        for i, (dv_i, dtheta_i) in enumerate(zip(dv, dtheta), start=1):
+            v_est = v_est + R_est.apply(dv_i) + np.array([0.0, 0.0, g_z]) / fs
+            R_est = R_est * Rotation.from_rotvec(dtheta_i)
+            R_expect = _matrix_from_euler_zyx(euler_nb[i])
+            np.testing.assert_allclose(v_est, v_n[i], atol=1e-10)
+            np.testing.assert_allclose(R_est.as_matrix(), R_expect, atol=1e-10)
+
+    def test_array_like(self):
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(10.0, 10)
+
+        out = ap.simulate.increments(10.0, v_n.tolist(), euler_nb.tolist())
+        out_expect = ap.simulate.increments(10.0, v_n, euler_nb)
+
+        for arr, arr_expect in zip(out, out_expect):
+            np.testing.assert_array_equal(arr, arr_expect)
+
+    @pytest.mark.parametrize("fs", [0.0, -10.0])
+    def test_fs_raises(self, fs):
+        with pytest.raises(ValueError, match="'fs' must be positive"):
+            ap.simulate.increments(fs, np.zeros((10, 3)), np.zeros((10, 3)))
+
+    @pytest.mark.parametrize(
+        "shape_v, shape_euler",
+        [((10, 3), (9, 3)), ((3,), (3,)), ((10, 2), (10, 2)), ((1, 3), (10, 3))],
+    )
+    def test_shape_raises(self, shape_v, shape_euler):
+        with pytest.raises(ValueError, match="must both have shape"):
+            ap.simulate.increments(10.0, np.zeros(shape_v), np.zeros(shape_euler))
+
+    @pytest.mark.parametrize("n", [0, 1])
+    def test_too_few_samples_raises(self, n):
+        with pytest.raises(ValueError, match="At least two samples"):
+            ap.simulate.increments(10.0, np.zeros((n, 3)), np.zeros((n, 3)))
+
+    def test_nav_frame_raises(self):
+        with pytest.raises(ValueError, match="Unknown navigation frame"):
+            ap.simulate.increments(
+                10.0, np.zeros((10, 3)), np.zeros((10, 3)), nav_frame="invalid"
+            )

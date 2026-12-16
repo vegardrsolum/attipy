@@ -2,10 +2,15 @@ from dataclasses import dataclass, field, fields
 from importlib import resources
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from .._frames import _gravity_nav
-from .._transforms import _matrix_from_euler_zyx_batch
+from .._quatops import _quatprod
+from .._transforms import (
+    _matrix_from_euler_zyx_batch,
+    _quat_from_euler_zyx,
+    _rotvec_from_quat,
+)
 from ._dof import DOF, Beat, Constant, dofs_from_csd, multiply
 
 _PACKAGE_PATH = resources.files(__package__)
@@ -219,7 +224,106 @@ def _angular_velocity_body(
     return w_b
 
 
+def _angular_acceleration_body(
+    euler_nb: NDArray[np.float64],
+    euler_nb_dot: NDArray[np.float64],
+    euler_nb_ddot: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """
+    Angular acceleration in the body frame, i.e., the time derivative of the angular
+    velocity given by :func:`_angular_velocity_body`.
+
+    Parameters
+    ----------
+    euler_nb : ndarray, shape (n, 3)
+        Euler angles (roll, pitch, yaw) in radians.
+    euler_nb_dot : ndarray, shape (n, 3)
+        Time derivatives of Euler angles (roll_dot, pitch_dot, yaw_dot)
+        in radians per second.
+    euler_nb_ddot : ndarray, shape (n, 3)
+        Second time derivatives of Euler angles (roll_ddot, pitch_ddot, yaw_ddot)
+        in radians per second squared.
+
+    Returns
+    -------
+    ndarray, shape (n, 3)
+        Angular acceleration in radians per second squared, expressed in the body
+        frame.
+    """
+    roll, pitch, _ = euler_nb.T
+    roll_dot, pitch_dot, yaw_dot = euler_nb_dot.T
+
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+
+    # The angular velocity is linear in the Euler angle rates, w_b = E @ euler_dot,
+    # and thus dw_b/dt = E @ euler_ddot + dE/dt @ euler_dot.
+    dw_b = _angular_velocity_body(euler_nb, euler_nb_ddot)
+    dw_b[:, 0] -= cp * pitch_dot * yaw_dot
+    dw_b[:, 1] += (
+        -sr * roll_dot * pitch_dot
+        + (cr * cp * roll_dot - sr * sp * pitch_dot) * yaw_dot
+    )
+    dw_b[:, 2] -= (
+        cr * roll_dot * pitch_dot + (sr * cp * roll_dot + cr * sp * pitch_dot) * yaw_dot
+    )
+
+    return dw_b
+
+
+def _apply_lever_arm(
+    p_n: NDArray[np.float64],
+    v_n: NDArray[np.float64],
+    a_n: NDArray[np.float64],
+    euler_nb: NDArray[np.float64],
+    w_b: NDArray[np.float64],
+    dw_b: NDArray[np.float64],
+    r_b: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """
+    Transfer position, velocity and acceleration from the body frame's origin to
+    another point on the rigid body.
+
+    Parameters
+    ----------
+    p_n : ndarray, shape (n, 3)
+        Position in m, expressed in the navigation frame.
+    v_n : ndarray, shape (n, 3)
+        Velocity in m/s, expressed in the navigation frame.
+    a_n : ndarray, shape (n, 3)
+        Acceleration in m/s^2, expressed in the navigation frame.
+    euler_nb : ndarray, shape (n, 3)
+        Euler angles (roll, pitch, yaw) in radians.
+    w_b : ndarray, shape (n, 3)
+        Angular velocity in rad/s, expressed in the body frame.
+    dw_b : ndarray, shape (n, 3)
+        Angular acceleration in rad/s^2, expressed in the body frame.
+    r_b : ndarray, shape (3,)
+        Lever arm in m, from the body frame's origin to the point of interest,
+        expressed in the body frame.
+
+    Returns
+    -------
+    p_n : ndarray, shape (n, 3)
+        Position of the point in m, expressed in the navigation frame.
+    v_n : ndarray, shape (n, 3)
+        Velocity of the point in m/s, expressed in the navigation frame.
+    a_n : ndarray, shape (n, 3)
+        Acceleration of the point in m/s^2, expressed in the navigation frame.
+    """
+    R_nb = _matrix_from_euler_zyx_batch(euler_nb)
+    dr_b = np.cross(w_b, r_b)
+    d2r_b = np.cross(dw_b, r_b) + np.cross(w_b, dr_b)
+
+    p_n = p_n + R_nb @ r_b
+    v_n = v_n + np.einsum("nij,nj->ni", R_nb, dr_b)
+    a_n = a_n + np.einsum("nij,nj->ni", R_nb, d2r_b)
+
+    return p_n, v_n, a_n
+
+
 def _sample_motion(motion: Motion, t: NDArray[np.float64]) -> tuple[
+    NDArray[np.float64],
     NDArray[np.float64],
     NDArray[np.float64],
     NDArray[np.float64],
@@ -248,6 +352,8 @@ def _sample_motion(motion: Motion, t: NDArray[np.float64]) -> tuple[
         Euler angle (roll, pitch, yaw) timeseries in radians.
     euler_nb_dot : ndarray, shape (n, 3)
         Euler angle rate timeseries in radians per second.
+    euler_nb_ddot : ndarray, shape (n, 3)
+        Euler angle acceleration timeseries in radians per second squared.
     """
     pos_sig = [dof(t) for dof in (motion.x, motion.y, motion.z)]
     att_sig = [dof(t) for dof in (motion.roll, motion.pitch, motion.yaw)]
@@ -257,8 +363,9 @@ def _sample_motion(motion: Motion, t: NDArray[np.float64]) -> tuple[
     a_n = np.column_stack([d2ydt2 for _, _, d2ydt2 in pos_sig])
     euler_nb = np.column_stack([y for y, _, _ in att_sig])
     euler_nb_dot = np.column_stack([dydt for _, dydt, _ in att_sig])
+    euler_nb_ddot = np.column_stack([d2ydt2 for _, _, d2ydt2 in att_sig])
 
-    return p_n, v_n, a_n, euler_nb, euler_nb_dot
+    return p_n, v_n, a_n, euler_nb, euler_nb_dot, euler_nb_ddot
 
 
 def trajectory(
@@ -268,6 +375,7 @@ def trajectory(
     g: float = 9.80665,
     nav_frame: str = "NED",
     motion: str | Motion = "beat-6dof",
+    lever_arm: ArrayLike = (0.0, 0.0, 0.0),
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64],
@@ -306,6 +414,13 @@ def trajectory(
         Presets are adapted to ``nav_frame``, while ``Motion`` instances are
         used as-is and must therefore be defined relative to ``nav_frame``.
         Defaults to 'beat-6dof'.
+    lever_arm : array_like, shape (3,), optional
+        Location of the IMU in meters, relative to the body frame's origin and
+        expressed in the body frame. The position, velocity and specific force
+        signals are given at this point, while ``motion`` describes the motion of
+        the body frame's origin. The lever arm is used as-is, regardless of
+        ``nav_frame``. Defaults to (0.0, 0.0, 0.0), i.e., the IMU is located at the
+        body frame's origin.
 
     Returns
     -------
@@ -321,6 +436,14 @@ def trajectory(
         Specific force timeseries in m/s^2, expressed in the body frame.
     w_b : ndarray, shape (n, 3)
         Angular rate timeseries in rad/s, expressed in the body frame.
+
+    Notes
+    -----
+    Rotation about a fixed pivot point is obtained by combining a pure rotation with
+    a lever arm. The pivot point is then located at the navigation frame's origin,
+    and ``lever_arm`` is the vector from the pivot point to the IMU::
+
+        trajectory(motion="beat-3dof", lever_arm=(0.0, 0.0, -10.0))
     """
 
     if fs <= 0.0:
@@ -329,6 +452,10 @@ def trajectory(
         raise ValueError("'n' must be a whole number of samples.")
     if n <= 0:
         raise ValueError("'n' must be positive.")
+
+    r_b = np.asarray_chkfinite(lever_arm, dtype=np.float64)
+    if r_b.shape != (3,):
+        raise ValueError("'lever_arm' must have shape (3,).")
 
     g_n = _gravity_nav(g, nav_frame)
 
@@ -340,10 +467,88 @@ def trajectory(
     t: NDArray[np.float64] = dt * np.arange(n, dtype=np.float64)
 
     # Kinematics
-    p_n, v_n, a_n, euler_nb, euler_nb_dot = _sample_motion(motion, t)
-
-    # IMU signals from kinematics
-    f_b = _specific_force_body(a_n, euler_nb, g_n)
+    p_n, v_n, a_n, euler_nb, euler_nb_dot, euler_nb_ddot = _sample_motion(motion, t)
     w_b = _angular_velocity_body(euler_nb, euler_nb_dot)
 
+    # Kinematics at the IMU's location
+    if r_b.any():
+        dw_b = _angular_acceleration_body(euler_nb, euler_nb_dot, euler_nb_ddot)
+        p_n, v_n, a_n = _apply_lever_arm(p_n, v_n, a_n, euler_nb, w_b, dw_b, r_b)
+
+    # Specific force from kinematics
+    f_b = _specific_force_body(a_n, euler_nb, g_n)
+
     return t, p_n, v_n, euler_nb, f_b, w_b
+
+
+def increments(
+    fs: float,
+    v_n: ArrayLike,
+    euler_nb: ArrayLike,
+    *,
+    g: float = 9.80665,
+    nav_frame: str = "NED",
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """
+    Generate synthetic, noise-free IMU increments from velocity and attitude signals,
+    e.g., as given by :func:`trajectory`.
+
+    The increments are exact, i.e., equivalent to ideal sculling and coning integrals
+    of the specific force and the angular rate over each sampling interval. In contrast,
+    the approximations ``f_b / fs`` and ``w_b / fs`` assume that the specific force
+    and the angular rate are constant over the sampling interval.
+
+    Parameters
+    ----------
+    fs : float
+        Sampling frequency in Hz.
+    v_n : array_like, shape (n, 3)
+        Velocity timeseries in m/s, expressed in the navigation frame.
+    euler_nb : array_like, shape (n, 3)
+        Euler angle (roll, pitch, yaw) timeseries in radians.
+    g : float, optional
+        The gravitational acceleration in m/s^2. Defaults to the 'standard gravity'
+        of 9.80665 m/s^2.
+    nav_frame : {'NED', 'ENU'}, optional
+        Specifies the navigation frame. Either 'NED' (North-East-Down) or 'ENU'
+        (East-North-Up). Defaults to 'NED'.
+
+    Returns
+    -------
+    dv : ndarray, shape (n - 1, 3)
+        Velocity increments (sculling integrals) in m/s, expressed in the body frame
+        at the start of each sampling interval.
+    dtheta : ndarray, shape (n - 1, 3)
+        Attitude increments (coning integrals) in radians, given as rotation vectors.
+
+    Notes
+    -----
+    The first increment covers the interval between the first and the second sample.
+    Thus, ``dv[i]`` and ``dtheta[i]`` take the velocity and attitude from sample ``i``
+    to sample ``i + 1``.
+    """
+
+    if fs <= 0.0:
+        raise ValueError("'fs' must be positive.")
+
+    v_n = np.asarray_chkfinite(v_n, dtype=np.float64)
+    euler_nb = np.asarray_chkfinite(euler_nb, dtype=np.float64)
+    if v_n.ndim != 2 or v_n.shape[1] != 3 or v_n.shape != euler_nb.shape:
+        raise ValueError("'v_n' and 'euler_nb' must both have shape (n, 3).")
+    if len(v_n) < 2:
+        raise ValueError("At least two samples are required.")
+
+    g_n = _gravity_nav(g, nav_frame)
+
+    # Velocity increments
+    R_nb = _matrix_from_euler_zyx_batch(euler_nb[:-1])
+    dv = np.einsum("nji,nj->ni", R_nb, np.diff(v_n, axis=0) - g_n / fs)
+
+    # Attitude increments
+    q_nb = np.array([_quat_from_euler_zyx(euler_i) for euler_i in euler_nb])
+    q_bn = q_nb * np.array([1.0, -1.0, -1.0, -1.0])
+    dtheta = np.array(
+        [_rotvec_from_quat(_quatprod(p, q)) for p, q in zip(q_bn[:-1], q_nb[1:])]
+    )
+
+    return dv, dtheta
