@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 import attipy as ap
 from attipy._transforms import _matrix_from_euler_zyx, _matrix_from_euler_zyx_batch
@@ -24,6 +25,18 @@ def _eval_motion(motion, t):
     the DOFs ordered as in ``NAMES``, and (y, dydt, d2ydt2) along the second axis.
     """
     return np.array([getattr(motion, name)(t) for name in NAMES])
+
+
+class _Ramp(DOF):
+    """
+    Constant rate DOF signal, y = rate * t.
+    """
+
+    def __init__(self, rate):
+        self._rate = rate
+
+    def _evaluate(self, t):
+        return self._rate * t, self._rate * np.ones_like(t), np.zeros_like(t)
 
 
 def _strapdown_euler(fs, euler0, f_b, w_b):
@@ -456,3 +469,126 @@ class Test_trajectory:
         t, *_ = ap.simulate.trajectory(n=100.0)
 
         assert len(t) == 100
+
+
+class Test_increments:
+    @pytest.mark.parametrize("nav_frame, g_z", [("NED", 5.0), ("ENU", -5.0)])
+    def test_stationary(self, nav_frame, g_z):
+        fs = 20.0
+        n = 10
+        dv, dtheta = ap.simulate.increments(
+            fs, np.zeros((n, 3)), np.zeros((n, 3)), g=5.0, nav_frame=nav_frame
+        )
+
+        np.testing.assert_allclose(dv, np.tile([0.0, 0.0, -g_z / fs], (n - 1, 1)))
+        np.testing.assert_array_equal(dtheta, np.zeros((n - 1, 3)))
+
+    def test_default(self):
+        fs = 10.0
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(fs, 100)
+
+        out = ap.simulate.increments(fs, v_n, euler_nb)
+        out_expect = ap.simulate.increments(
+            fs, v_n, euler_nb, g=9.80665, nav_frame="NED"
+        )
+
+        for arr, arr_expect in zip(out, out_expect):
+            assert arr.shape == (99, 3)
+            np.testing.assert_array_equal(arr, arr_expect)
+
+    @pytest.mark.parametrize("axis, name", enumerate(("roll", "pitch", "yaw")))
+    def test_constant_rate(self, axis, name):
+        # Fixed axis of rotation -> no coning. The rates are high enough for roll
+        # and yaw to make several turns.
+        fs = 10.0
+        n = 200
+        rate = 0.05 if name == "pitch" else 1.0
+        motion = Motion(**{name: _Ramp(rate)})
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(fs, n, motion=motion)
+        euler_nb = (euler_nb + np.pi) % (2.0 * np.pi) - np.pi  # wrap to [-pi, pi)
+
+        _, dtheta = ap.simulate.increments(fs, v_n, euler_nb)
+
+        dtheta_expect = np.zeros((n - 1, 3))
+        dtheta_expect[:, axis] = rate / fs
+        np.testing.assert_allclose(dtheta, dtheta_expect, atol=1e-12)
+
+    @pytest.mark.parametrize("nav_frame", ["NED", "ENU"])
+    @pytest.mark.parametrize("motion", ["beat-6dof", "vessel-6dof"])
+    def test_matches_integrated_imu_signals(self, motion, nav_frame):
+        # Sculling and coning integrals evaluated numerically (midpoint rule) from
+        # high-rate specific force and angular rate signals
+        fs = 10.0
+        n = 101
+        oversampling = 200
+        fs_high = fs * oversampling
+        _, _, v_n, euler_nb, f_b, w_b = ap.simulate.trajectory(
+            2.0 * fs_high,
+            2 * oversampling * (n - 1) + 1,
+            motion=motion,
+            nav_frame=nav_frame,
+        )
+        v_n, euler_nb = v_n[:: 2 * oversampling], euler_nb[:: 2 * oversampling]
+        f_mid = f_b[1::2].reshape(n - 1, oversampling, 3)
+        w_mid = w_b[1::2].reshape(n - 1, oversampling, 3)
+
+        dv, dtheta = ap.simulate.increments(fs, v_n, euler_nb, nav_frame=nav_frame)
+
+        dv_expect = np.zeros((n - 1, 3))
+        R = Rotation.identity(n - 1)  # attitude relative to start of interval
+        for i in range(oversampling):
+            R_half = R * Rotation.from_rotvec(0.5 * w_mid[:, i] / fs_high)
+            dv_expect += R_half.apply(f_mid[:, i]) / fs_high
+            R = R * Rotation.from_rotvec(w_mid[:, i] / fs_high)
+        np.testing.assert_allclose(dv, dv_expect, atol=1e-8)
+        np.testing.assert_allclose(dtheta, R.as_rotvec(), atol=1e-8)
+
+    @pytest.mark.parametrize("nav_frame, g_z", [("NED", 9.80665), ("ENU", -9.80665)])
+    def test_strapdown(self, nav_frame, g_z):
+        # Strapdown integration of the increments is exact, also at low sampling rates
+        fs = 2.0
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(fs, 1000, nav_frame=nav_frame)
+
+        dv, dtheta = ap.simulate.increments(fs, v_n, euler_nb, nav_frame=nav_frame)
+
+        v_est = v_n[0]
+        R_est = Rotation.from_matrix(_matrix_from_euler_zyx(euler_nb[0]))
+        for i, (dv_i, dtheta_i) in enumerate(zip(dv, dtheta), start=1):
+            v_est = v_est + R_est.apply(dv_i) + np.array([0.0, 0.0, g_z]) / fs
+            R_est = R_est * Rotation.from_rotvec(dtheta_i)
+            R_expect = _matrix_from_euler_zyx(euler_nb[i])
+            np.testing.assert_allclose(v_est, v_n[i], atol=1e-10)
+            np.testing.assert_allclose(R_est.as_matrix(), R_expect, atol=1e-10)
+
+    def test_array_like(self):
+        _, _, v_n, euler_nb, *_ = ap.simulate.trajectory(10.0, 10)
+
+        out = ap.simulate.increments(10.0, v_n.tolist(), euler_nb.tolist())
+        out_expect = ap.simulate.increments(10.0, v_n, euler_nb)
+
+        for arr, arr_expect in zip(out, out_expect):
+            np.testing.assert_array_equal(arr, arr_expect)
+
+    @pytest.mark.parametrize("fs", [0.0, -10.0])
+    def test_fs_raises(self, fs):
+        with pytest.raises(ValueError, match="'fs' must be positive"):
+            ap.simulate.increments(fs, np.zeros((10, 3)), np.zeros((10, 3)))
+
+    @pytest.mark.parametrize(
+        "shape_v, shape_euler",
+        [((10, 3), (9, 3)), ((3,), (3,)), ((10, 2), (10, 2)), ((1, 3), (10, 3))],
+    )
+    def test_shape_raises(self, shape_v, shape_euler):
+        with pytest.raises(ValueError, match="must both have shape"):
+            ap.simulate.increments(10.0, np.zeros(shape_v), np.zeros(shape_euler))
+
+    @pytest.mark.parametrize("n", [0, 1])
+    def test_too_few_samples_raises(self, n):
+        with pytest.raises(ValueError, match="At least two samples"):
+            ap.simulate.increments(10.0, np.zeros((n, 3)), np.zeros((n, 3)))
+
+    def test_nav_frame_raises(self):
+        with pytest.raises(ValueError, match="Unknown navigation frame"):
+            ap.simulate.increments(
+                10.0, np.zeros((10, 3)), np.zeros((10, 3)), nav_frame="invalid"
+            )

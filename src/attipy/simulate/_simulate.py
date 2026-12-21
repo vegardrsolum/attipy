@@ -2,10 +2,15 @@ from dataclasses import dataclass, field, fields
 from importlib import resources
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from .._frames import _gravity_nav
-from .._transforms import _matrix_from_euler_zyx_batch
+from .._quatops import _quatprod
+from .._transforms import (
+    _matrix_from_euler_zyx_batch,
+    _quat_from_euler_zyx,
+    _rotvec_from_quat,
+)
 from ._dof import DOF, Beat, Constant, dofs_from_csd, multiply
 
 _PACKAGE_PATH = resources.files(__package__)
@@ -347,3 +352,76 @@ def trajectory(
     w_b = _angular_velocity_body(euler_nb, euler_nb_dot)
 
     return t, p_n, v_n, euler_nb, f_b, w_b
+
+
+def increments(
+    fs: float,
+    v_n: ArrayLike,
+    euler_nb: ArrayLike,
+    *,
+    g: float = 9.80665,
+    nav_frame: str = "NED",
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """
+    Generate synthetic, noise-free IMU increments from velocity and attitude signals,
+    e.g., as given by :func:`trajectory`.
+
+    The increments are exact, i.e., equivalent to ideal sculling and coning integrals
+    of the specific force and the angular rate over each sampling interval. In contrast,
+    the approximations ``f_b / fs`` and ``w_b / fs`` assume that the specific force
+    and the angular rate are constant over the sampling interval.
+
+    Parameters
+    ----------
+    fs : float
+        Sampling frequency in Hz.
+    v_n : array_like, shape (n, 3)
+        Velocity timeseries in m/s, expressed in the navigation frame.
+    euler_nb : array_like, shape (n, 3)
+        Euler angle (roll, pitch, yaw) timeseries in radians.
+    g : float, optional
+        The gravitational acceleration in m/s^2. Defaults to the 'standard gravity'
+        of 9.80665 m/s^2.
+    nav_frame : {'NED', 'ENU'}, optional
+        Specifies the navigation frame. Either 'NED' (North-East-Down) or 'ENU'
+        (East-North-Up). Defaults to 'NED'.
+
+    Returns
+    -------
+    dv : ndarray, shape (n - 1, 3)
+        Velocity increments (sculling integrals) in m/s, expressed in the body frame
+        at the start of each sampling interval.
+    dtheta : ndarray, shape (n - 1, 3)
+        Attitude increments (coning integrals) in radians, given as rotation vectors.
+
+    Notes
+    -----
+    The first increment covers the interval between the first and the second sample.
+    Thus, ``dv[i]`` and ``dtheta[i]`` take the velocity and attitude from sample ``i``
+    to sample ``i + 1``.
+    """
+
+    if fs <= 0.0:
+        raise ValueError("'fs' must be positive.")
+
+    v_n = np.asarray_chkfinite(v_n, dtype=np.float64)
+    euler_nb = np.asarray_chkfinite(euler_nb, dtype=np.float64)
+    if v_n.ndim != 2 or v_n.shape[1] != 3 or v_n.shape != euler_nb.shape:
+        raise ValueError("'v_n' and 'euler_nb' must both have shape (n, 3).")
+    if len(v_n) < 2:
+        raise ValueError("At least two samples are required.")
+
+    g_n = _gravity_nav(g, nav_frame)
+
+    # Velocity increments
+    R_nb = _matrix_from_euler_zyx_batch(euler_nb[:-1])
+    dv = np.einsum("nji,nj->ni", R_nb, np.diff(v_n, axis=0) - g_n / fs)
+
+    # Attitude increments
+    q_nb = np.array([_quat_from_euler_zyx(euler_i) for euler_i in euler_nb])
+    q_bn = q_nb * np.array([1.0, -1.0, -1.0, -1.0])
+    dtheta = np.array(
+        [_rotvec_from_quat(_quatprod(p, q)) for p, q in zip(q_bn[:-1], q_nb[1:])]
+    )
+
+    return dv, dtheta
