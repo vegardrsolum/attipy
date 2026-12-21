@@ -2,6 +2,7 @@ from dataclasses import dataclass, field, fields
 from importlib import resources
 
 import numpy as np
+from numba import njit
 from numpy.typing import ArrayLike, NDArray
 
 from .._frames import _gravity_nav
@@ -354,6 +355,34 @@ def trajectory(
     return t, p_n, v_n, euler_nb, f_b, w_b
 
 
+@njit
+def _attitude_increments(euler_nb: NDArray[np.float64]) -> NDArray[np.float64]:
+    """
+    Attitude increments between consecutive samples of an attitude timeseries.
+
+    Parameters
+    ----------
+    euler_nb : ndarray, shape (n, 3)
+        Euler angle (roll, pitch, yaw) timeseries in radians.
+
+    Returns
+    -------
+    ndarray, shape (n - 1, 3)
+        Rotation vectors of the relative rotations, q_nb[i]* ⊗ q_nb[i + 1].
+    """
+    n = euler_nb.shape[0]
+    dtheta = np.empty((n - 1, 3))
+
+    q_prev = _quat_from_euler_zyx(euler_nb[0])
+    for i in range(1, n):
+        q = _quat_from_euler_zyx(euler_nb[i])
+        q_prev_conj = np.array([q_prev[0], -q_prev[1], -q_prev[2], -q_prev[3]])
+        dtheta[i - 1] = _rotvec_from_quat(_quatprod(q_prev_conj, q))
+        q_prev = q
+
+    return dtheta
+
+
 def increments(
     fs: float,
     v_n: ArrayLike,
@@ -366,10 +395,10 @@ def increments(
     Generate synthetic, noise-free IMU increments from velocity and attitude signals,
     e.g., as given by :func:`trajectory`.
 
-    The increments are exact, i.e., equivalent to ideal sculling and coning integrals
-    of the specific force and the angular rate over each sampling interval. In contrast,
-    the approximations ``f_b / fs`` and ``w_b / fs`` assume that the specific force
-    and the angular rate are constant over the sampling interval.
+    The increments are exact, i.e., they are the integrated specific force and angular
+    rate over each sampling interval, including ideal sculling and coning compensation.
+    In contrast, the approximations ``f_b / fs`` and ``w_b / fs`` assume that the
+    specific force and the angular rate are constant over the sampling interval.
 
     Parameters
     ----------
@@ -389,16 +418,31 @@ def increments(
     Returns
     -------
     dv : ndarray, shape (n - 1, 3)
-        Velocity increments (sculling integrals) in m/s, expressed in the body frame
-        at the start of each sampling interval.
+        Velocity increments in m/s, expressed in the body frame at the start of each
+        sampling interval. Gravity is not included.
     dtheta : ndarray, shape (n - 1, 3)
-        Attitude increments (coning integrals) in radians, given as rotation vectors.
+        Attitude increments in radians, given as rotation vectors. Each increment is
+        the rotation from the body frame at the start of the sampling interval to the
+        body frame at the end of it.
 
     Notes
     -----
     The first increment covers the interval between the first and the second sample.
     Thus, ``dv[i]`` and ``dtheta[i]`` take the velocity and attitude from sample ``i``
-    to sample ``i + 1``.
+    to sample ``i + 1``, such that the strapdown equations::
+
+        v_n[i + 1] = v_n[i] + R_nb[i] @ dv[i] + g_n / fs
+        q_nb[i + 1] = q_nb[i] ⊗ q(dtheta[i])
+
+    hold exactly. Here, ``R_nb[i]`` and ``q_nb[i]`` are the attitude at sample ``i``,
+    ``g_n`` is the gravity vector in the navigation frame, and ``q(dtheta[i])`` is the
+    unit quaternion corresponding to the rotation vector ``dtheta[i]``.
+
+    The increments assume a flat, non-rotating navigation frame with constant gravity,
+    as in :func:`trajectory`. They depend only on the velocity and attitude at the
+    ends of each sampling interval, and are thus exact for any continuous motion in
+    between. However, the rotation over each sampling interval must be less than
+    pi radians, as larger rotations are ambiguous when given as rotation vectors.
     """
 
     if fs <= 0.0:
@@ -418,10 +462,6 @@ def increments(
     dv = np.einsum("nji,nj->ni", R_nb, np.diff(v_n, axis=0) - g_n / fs)
 
     # Attitude increments
-    q_nb = np.array([_quat_from_euler_zyx(euler_i) for euler_i in euler_nb])
-    q_bn = q_nb * np.array([1.0, -1.0, -1.0, -1.0])
-    dtheta = np.array(
-        [_rotvec_from_quat(_quatprod(p, q)) for p, q in zip(q_bn[:-1], q_nb[1:])]
-    )
+    dtheta = _attitude_increments(euler_nb)
 
     return dv, dtheta
